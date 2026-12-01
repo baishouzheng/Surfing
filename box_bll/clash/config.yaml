@@ -49,37 +49,14 @@ p: &p
 A: &A
   filter: "^(?!.*(套餐|重置|剩余|到期|订阅|群|账户|流量|有效期|时间|官网|失联|余额)).*$"
   use:
-  - "1.主要地址"
-  - "2.备用地址"
-  - "3.额外地址"
+  - "快跑"
+  - "雨燕云"
 All: &All
   type: url-test
   use:
-  - "1.主要地址"
-  - "2.备用地址"
-  - "3.额外地址"
+  - "快跑"
+  - "雨燕云"
 proxy-providers:
-  "1.主要地址":
-    <<: *p
-    override:
-      additional-prefix: "Main："
-      <<: *proxy_fp
-    path: "./proxies/1.主要地址.yaml"
-    url: "此处引入您的Clash订阅链接地址"
-  "2.备用地址":
-    <<: *p
-    override:
-      additional-prefix: "Minor："
-      <<: *proxy_fp
-    path: "./proxies/2.备用地址.yaml"
-    url: "此处引入您的Clash订阅链接地址"
-  "3.额外地址":
-    <<: *p
-    override:
-      additional-prefix: "Additi："
-      <<: *proxy_fp
-    path: "./proxies/3.额外地址.yaml"
-    url: "此处引入您的Clash订阅链接地址"
 # —————————
 # 节点记忆
 profile: # ← 此行位置请勿变动！此为模块更新时备份恢复订阅的【结束标记】 ↑
