@@ -111,10 +111,14 @@ start_redirect() {
 
   ${iptables} -t nat -A BOX_EXTERNAL -p tcp -i lo -j REDIRECT --to-ports "${redir_port}"
   if [ "${#ap_list[@]}" -ne 0 ]; then
-    for ap in "${ap_list[@]}" ; do
-      ${iptables} -t nat -A BOX_EXTERNAL -p tcp -i "${ap}" -j REDIRECT --to-ports "${redir_port}"
-    done
-    log Info "外部接口: [${ap_list[*]}] NAT REDIRECT 已就绪."
+    if [ "${enable_ap_proxy:-true}" = "true" ]; then
+      for ap in "${ap_list[@]}" ; do
+        ${iptables} -t nat -A BOX_EXTERNAL -p tcp -i "${ap}" -j REDIRECT --to-ports "${redir_port}"
+      done
+      log Info "外部接口: [${ap_list[*]}] NAT REDIRECT 已就绪."
+    else
+      log Info "热点代理已关闭 (enable_ap_proxy=false): 外部接口 [${ap_list[*]}] 将绕过 NAT REDIRECT."
+    fi
   fi
 
   ${iptables} -t nat -I PREROUTING -j BOX_EXTERNAL
@@ -188,6 +192,11 @@ start_redirect() {
   if { [ "${mihomo_dns_forward}" = "true" ] && [ "${bin_name}" = "mihomo" ]; } || [ "${bin_name}" = "clash" ]; then
     ${iptables} -t nat -N CLASH_DNS_EXTERNAL
     ${iptables} -t nat -F CLASH_DNS_EXTERNAL
+    if [ "${enable_ap_proxy:-true}" != "true" ] && [ "${#ap_list[@]}" -ne 0 ]; then
+      for ap in "${ap_list[@]}" ; do
+        ${iptables} -t nat -A CLASH_DNS_EXTERNAL -i "${ap}" -j RETURN
+      done
+    fi
     ${iptables} -t nat -A CLASH_DNS_EXTERNAL -p udp --dport 53 -j REDIRECT --to-ports "${clash_dns_port}"
     ${iptables} -t nat -I PREROUTING -j CLASH_DNS_EXTERNAL
 
@@ -286,11 +295,15 @@ start_tproxy() {
   ${iptables} -t mangle -A BOX_EXTERNAL -p udp -i lo -j TPROXY --on-port "${tproxy_port}" --tproxy-mark "${mark_id}"
 
   if [ "${#ap_list[@]}" -ne 0 ]; then
-    for ap in "${ap_list[@]}" ; do
-      ${iptables} -t mangle -A BOX_EXTERNAL -p tcp -i "${ap}" -j TPROXY --on-port "${tproxy_port}" --tproxy-mark "${mark_id}"
-      ${iptables} -t mangle -A BOX_EXTERNAL -p udp -i "${ap}" -j TPROXY --on-port "${tproxy_port}" --tproxy-mark "${mark_id}"
-    done
-    [ "${iptables}" = "${SYS_IPTABLES} -w 100" ] && log Info "外部接口: [${ap_list[*]}] TPROXY 劫持已就绪."
+    if [ "${enable_ap_proxy:-true}" = "true" ]; then
+      for ap in "${ap_list[@]}" ; do
+        ${iptables} -t mangle -A BOX_EXTERNAL -p tcp -i "${ap}" -j TPROXY --on-port "${tproxy_port}" --tproxy-mark "${mark_id}"
+        ${iptables} -t mangle -A BOX_EXTERNAL -p udp -i "${ap}" -j TPROXY --on-port "${tproxy_port}" --tproxy-mark "${mark_id}"
+      done
+      [ "${iptables}" = "${SYS_IPTABLES} -w 100" ] && log Info "外部接口: [${ap_list[*]}] TPROXY 劫持已就绪."
+    else
+      [ "${iptables}" = "${SYS_IPTABLES} -w 100" ] && log Info "热点代理已关闭 (enable_ap_proxy=false): 外部接口 [${ap_list[*]}] 将绕过 TPROXY 劫持."
+    fi
   fi
 
   ${iptables} -t mangle -I PREROUTING -j BOX_EXTERNAL
@@ -397,6 +410,11 @@ start_tproxy() {
       if [ "$use_nat_table" = "true" ]; then
           ${iptables} -t nat -N CLASH_DNS_EXTERNAL
           ${iptables} -t nat -F CLASH_DNS_EXTERNAL
+          if [ "${enable_ap_proxy:-true}" != "true" ] && [ "${#ap_list[@]}" -ne 0 ]; then
+            for ap in "${ap_list[@]}" ; do
+              ${iptables} -t nat -A CLASH_DNS_EXTERNAL -i "${ap}" -j RETURN
+            done
+          fi
           ${iptables} -t nat -A CLASH_DNS_EXTERNAL -p udp --dport 53 -j REDIRECT --to-ports "${clash_dns_port}"
           ${iptables} -t nat -I PREROUTING -j CLASH_DNS_EXTERNAL
 
@@ -413,6 +431,11 @@ start_tproxy() {
       else
           ${iptables} -t mangle -N CLASH_DNS_EXTERNAL
           ${iptables} -t mangle -F CLASH_DNS_EXTERNAL
+          if [ "${enable_ap_proxy:-true}" != "true" ] && [ "${#ap_list[@]}" -ne 0 ]; then
+            for ap in "${ap_list[@]}" ; do
+              ${iptables} -t mangle -A CLASH_DNS_EXTERNAL -i "${ap}" -j RETURN
+            done
+          fi
 
           ${iptables} -t mangle -A CLASH_DNS_EXTERNAL -p udp --dport 53 -j TPROXY --on-port "${tproxy_port}" --tproxy-mark "${mark_id}"
           ${iptables} -t mangle -I PREROUTING -j CLASH_DNS_EXTERNAL
@@ -496,57 +519,210 @@ stop_tproxy() {
   } >/dev/null 2>&1
 }
 
-disable_ipv6() {
-  {
-    echo 0 > /proc/sys/net/ipv6/conf/all/disable_ipv6
-    echo 0 > /proc/sys/net/ipv6/conf/default/disable_ipv6
+ipv6_iface_pattern() {
+  local pattern="^rmnet"
+  if [ -n "${ap_list[*]}" ]; then
+    for p in "${ap_list[@]}"; do
+      local clean_p=$(echo "$p" | tr -d '+')
+      pattern="${pattern}|^${clean_p}"
+    done
+  fi
+  echo "${pattern}"
+}
 
-    local pattern="^rmnet"
-    if [ -n "${ap_list[*]}" ]; then
-      for p in "${ap_list[@]}"; do
-        local clean_p=$(echo "$p" | tr -d '+')
-        pattern="${pattern}|^${clean_p}"
+ipv6_iface_excluded() {
+  local name="$1" pattern
+  [ -z "${ipv6_disable_exclude[*]:-}" ] && return 1
+  for pattern in "${ipv6_disable_exclude[@]}"; do
+    [ -n "${pattern}" ] || continue
+    case "$name" in
+      $pattern) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+ipv6_filter_disable() {
+  {
+    while ${SYS_IP6TABLES} -w 100 -t filter -D OUTPUT -j IPV6_DISABLE; do :; done
+    ${SYS_IP6TABLES} -w 100 -t filter -F IPV6_DISABLE
+    ${SYS_IP6TABLES} -w 100 -t filter -X IPV6_DISABLE
+
+    if [ -s "${ipv6_filter_fwd_state}" ]; then
+      while IFS= read -r ap; do
+        [ -n "${ap}" ] || continue
+        while ${SYS_IP6TABLES} -w 100 -t filter -D FORWARD -i "${ap}" -j IPV6_DISABLE_FWD; do :; done
+      done < "${ipv6_filter_fwd_state}"
+    else
+      for ap in "${ap_list[@]}"; do
+        while ${SYS_IP6TABLES} -w 100 -t filter -D FORWARD -i "${ap}" -j IPV6_DISABLE_FWD; do :; done
       done
     fi
+    rm -f "${ipv6_filter_fwd_state}"
+
+    ${SYS_IP6TABLES} -w 100 -t filter -F IPV6_DISABLE_FWD
+    ${SYS_IP6TABLES} -w 100 -t filter -X IPV6_DISABLE_FWD
+  } >/dev/null 2>&1
+}
+
+ipv6_filter_enable() {
+  if ${SYS_IP6TABLES} -w 100 -t filter -C OUTPUT -j IPV6_DISABLE 2>/dev/null && \
+     [ -f "${ipv6_filter_fwd_state}" ] && \
+     ${SYS_IP6TABLES} -w 100 -t filter -S IPV6_DISABLE_FWD >/dev/null 2>&1; then
+    return 0
+  fi
+  ipv6_filter_disable
+  {
+    ${SYS_IP6TABLES} -w 100 -t filter -N IPV6_DISABLE
+    ${SYS_IP6TABLES} -w 100 -t filter -F IPV6_DISABLE
+    # Allow system, IMS, radio and netd UIDs; block only app UIDs.
+    ${SYS_IP6TABLES} -w 100 -t filter -A IPV6_DISABLE -m owner --uid-owner 0-9999 -j RETURN
+    if [ -n "${box_user}" ]; then
+      ${SYS_IP6TABLES} -w 100 -t filter -A IPV6_DISABLE -m owner --uid-owner "${box_user}" -j RETURN
+    fi
+    ${SYS_IP6TABLES} -w 100 -t filter -A IPV6_DISABLE -p tcp -j REJECT --reject-with tcp-reset
+    ${SYS_IP6TABLES} -w 100 -t filter -A IPV6_DISABLE -j REJECT --reject-with icmp6-port-unreachable
+    ${SYS_IP6TABLES} -w 100 -t filter -C OUTPUT -j IPV6_DISABLE 2>/dev/null || \
+      ${SYS_IP6TABLES} -w 100 -t filter -I OUTPUT 1 -j IPV6_DISABLE
+
+    ${SYS_IP6TABLES} -w 100 -t filter -N IPV6_DISABLE_FWD
+    ${SYS_IP6TABLES} -w 100 -t filter -F IPV6_DISABLE_FWD
+    ${SYS_IP6TABLES} -w 100 -t filter -A IPV6_DISABLE_FWD -j REJECT --reject-with icmp6-port-unreachable
+
+    : > "${ipv6_filter_fwd_state}"
+    for ap in "${ap_list[@]}"; do
+      ${SYS_IP6TABLES} -w 100 -t filter -I FORWARD 1 -i "${ap}" -j IPV6_DISABLE_FWD
+      echo "${ap}" >> "${ipv6_filter_fwd_state}"
+    done
+  } >/dev/null 2>&1
+}
+
+# True when a previous disable left an interface with accept_ra=0, or
+# when tracked disable state still exists.
+ipv6_needs_restore() {
+  [ -f "${ipv6_disabled_flag}" ] && return 0
+  [ -s "${ipv6_disabled_ifaces}" ] && return 0
+  [ -s "${ipv6_filter_fwd_state}" ] && return 0
+  ${SYS_IP6TABLES} -w 100 -t filter -C OUTPUT -j IPV6_DISABLE 2>/dev/null && return 0
+  ${SYS_IP6TABLES} -w 100 -t filter -S IPV6_DISABLE_FWD >/dev/null 2>&1 && return 0
+
+  local pattern=$(ipv6_iface_pattern)
+  local interface_dir name
+  for interface_dir in /proc/sys/net/ipv6/conf/*; do
+    name="${interface_dir##*/}"
+    [ "$name" = "all" ] || [ "$name" = "default" ] || [ "$name" = "lo" ] || [ "$name" = "self" ] && continue
+    echo "$name" | grep -qE "${pattern}" || continue
+    ipv6_iface_excluded "$name" && continue
+    [ "$(cat "${interface_dir}/accept_ra" 2>/dev/null)" = "0" ] && return 0
+  done
+  return 1
+}
+
+disable_ipv6() {
+  local changed=""
+  {
+    # Do not write all/disable_ipv6: it is a global switch that would
+    # re-enable unrelated interfaces as well.
+    echo 0 > /proc/sys/net/ipv6/conf/default/disable_ipv6
+
+    local pattern=$(ipv6_iface_pattern)
 
     for interface_dir in /proc/sys/net/ipv6/conf/*; do
       local name="${interface_dir##*/}"
       [ "$name" = "all" ] || [ "$name" = "default" ] || [ "$name" = "lo" ] || [ "$name" = "self" ] && continue
 
       if echo "$name" | grep -qE "${pattern}"; then
-        if ip -6 addr show "$name" 2>/dev/null | grep -q "scope global"; then
-            ndc interface ipv6 "$name" disable
-            echo 1 > "${interface_dir}/disable_ipv6"
-            echo 0 > "${interface_dir}/accept_ra"
-        else
-            echo 0 > "${interface_dir}/disable_ipv6"
-            echo 2 > "${interface_dir}/accept_ra"
+        ipv6_iface_excluded "$name" && continue
+        local tracked=0
+        [ -f "${ipv6_disabled_ifaces}" ] && grep -Fqx "$name" "${ipv6_disabled_ifaces}" 2>/dev/null && tracked=1
+
+        # Only touch interfaces already tracked as disabled or holding a
+        # global address; otherwise a later call would re-enable an
+        # interface after its addresses have been flushed.
+        if [ "$tracked" -eq 0 ] && ! ip -6 addr show "$name" 2>/dev/null | grep -q "scope global"; then
+          continue
+        fi
+
+        ndc interface ipv6 "$name" disable
+        echo 1 > "${interface_dir}/disable_ipv6"
+        echo 0 > "${interface_dir}/accept_ra"
+        if [ "$tracked" -eq 0 ]; then
+          echo "$name" >> "${ipv6_disabled_ifaces}"
+          changed="${changed} ${name}"
         fi
       fi
     done
+    [ -s "${ipv6_disabled_ifaces}" ] || rm -f "${ipv6_disabled_ifaces}"
   } >/dev/null 2>&1
+  ipv6_filter_enable
+  [ -n "${changed}" ] && log Warn "IPv6 状态: 已禁用 [${changed# }]."
+}
+
+restore_ipv6_ra() {
+  ipv6_filter_disable
+  local restored=""
+  local name before_disabled before_ra
+  {
+    # Do not write all/disable_ipv6: restore only tracked interfaces so
+    # unrelated interfaces are not enabled globally.
+    echo 0 > /proc/sys/net/ipv6/conf/default/disable_ipv6
+    echo 2 > /proc/sys/net/ipv6/conf/all/accept_ra
+    echo 2 > /proc/sys/net/ipv6/conf/default/accept_ra
+
+    if [ -s "${ipv6_disabled_ifaces}" ]; then
+      while IFS= read -r name; do
+        [ -n "$name" ] || continue
+        [ -d "/proc/sys/net/ipv6/conf/${name}" ] || continue
+        before_disabled=$(cat "/proc/sys/net/ipv6/conf/${name}/disable_ipv6" 2>/dev/null)
+        before_ra=$(cat "/proc/sys/net/ipv6/conf/${name}/accept_ra" 2>/dev/null)
+        echo 0 > "/proc/sys/net/ipv6/conf/${name}/disable_ipv6"
+        echo 2 > "/proc/sys/net/ipv6/conf/${name}/accept_ra"
+        echo 2 > "/proc/sys/net/ipv6/conf/${name}/router_solicitations"
+        if [ "$before_disabled" = "1" ] || [ "$before_ra" = "0" ]; then
+          restored="${restored} ${name}"
+        fi
+      done < "${ipv6_disabled_ifaces}"
+    fi
+
+    # Legacy fallback when no interface list exists: only fix module-related
+    # interfaces with accept_ra=0, leaving system-set disable_ipv6=1 (e.g.
+    # Wi-Fi off) untouched.
+    local pattern=$(ipv6_iface_pattern)
+    for interface_dir in /proc/sys/net/ipv6/conf/*; do
+      name="${interface_dir##*/}"
+      [ "$name" = "all" ] || [ "$name" = "default" ] || [ "$name" = "lo" ] || [ "$name" = "self" ] && continue
+      echo "$name" | grep -qE "${pattern}" || continue
+      ipv6_iface_excluded "$name" && continue
+      before_ra=$(cat "${interface_dir}/accept_ra" 2>/dev/null)
+      [ "$before_ra" = "0" ] || continue
+      echo 0 > "${interface_dir}/disable_ipv6"
+      echo 2 > "${interface_dir}/accept_ra"
+      echo 2 > "${interface_dir}/router_solicitations"
+      restored="${restored} ${name}"
+    done
+
+    rm -f "${ipv6_disabled_ifaces}" "${ipv6_disabled_flag}"
+    ip -6 route flush cache
+  } >/dev/null 2>&1
+  [ -n "${restored}" ] && log Info "IPv6 状态: 已恢复 [${restored# }]."
 }
 
 enable_ipv6() {
+  restore_ipv6_ra
   {
     echo 0 > /proc/sys/net/ipv6/conf/all/disable_ipv6
     echo 0 > /proc/sys/net/ipv6/conf/default/disable_ipv6
     echo 2 > /proc/sys/net/ipv6/conf/all/accept_ra
     echo 2 > /proc/sys/net/ipv6/conf/default/accept_ra
 
-    local pattern="^rmnet"
-    if [ -n "${ap_list[*]}" ]; then
-      for p in "${ap_list[@]}"; do
-        local clean_p=$(echo "$p" | tr -d '+')
-        pattern="${pattern}|^${clean_p}"
-      done
-    fi
+    local pattern=$(ipv6_iface_pattern)
 
     for interface_dir in /proc/sys/net/ipv6/conf/*; do
       local name="${interface_dir##*/}"
       [ "$name" = "all" ] || [ "$name" = "default" ] || [ "$name" = "lo" ] || [ "$name" = "self" ] && continue
 
       if echo "$name" | grep -qE "${pattern}"; then
+        ipv6_iface_excluded "$name" && continue
         ndc interface ipv6 "$name" disable
 
         echo 0 > "${interface_dir}/disable_ipv6"
@@ -560,6 +736,7 @@ enable_ipv6() {
     done
     ip -6 route flush cache
   } >/dev/null 2>&1
+  rm -f "${ipv6_disabled_ifaces}"
 }
 
 wait_tun_device() {
@@ -598,6 +775,17 @@ tun_forward_ip_rules_del() {
         ${SYS_IP} rule del pref 6000
         ${SYS_IP} rule del pref 7000
         ${SYS_IP} rule del pref 8000
+        ${SYS_IP} rule del pref 8990
+        ${SYS_IP} -6 rule del pref 8990
+    } >/dev/null 2>&1
+}
+
+tun_forward_bypass_ip_rules() {
+    # Skip mihomo auto-route rules in the 9000 range: 9010 is its nop rule,
+    # so traffic falls through to 32766 main and uses the native routing table.
+    {
+        ${SYS_IP} rule add not iif lo goto 9010 pref 8990
+        ${SYS_IP} -6 rule add not iif lo goto 9010 pref 8990
     } >/dev/null 2>&1
 }
 
@@ -610,6 +798,13 @@ tun_forward_iptables_rules() {
 
 tun_forward_enable() {
     [ "${proxy_mode}" != "core" ] && [ "${proxy_method}" != "MIXED" ] && ! ifconfig "${tun_device}" >/dev/null 2>&1 && return 0
+
+    if [ "${enable_ap_proxy:-true}" != "true" ] && { [ "${proxy_mode}" = "core" ] || [ "${proxy_method}" = "MIXED" ]; }; then
+        tun_forward_disable
+        tun_forward_bypass_ip_rules
+        log Info "热点代理已关闭 (enable_ap_proxy=false): 已绕过虚拟网卡 [${tun_device}] 热点共享转发."
+        return 0
+    fi
 
     if ! ifconfig "${tun_device}" >/dev/null 2>&1; then
         wait_tun_device || return 1
@@ -634,6 +829,78 @@ tun_forward_disable() {
     } >/dev/null 2>&1
 }
 
+is_ipv4() {
+    case "$1" in
+        ""|*[!0-9.]*|*.*.*.*.*) return 1 ;;
+    esac
+    local IFS='.'
+    set -- $1
+    [ "$#" -eq 4 ] || return 1
+    for octet in "$@" ; do
+        [ -n "${octet}" ] || return 1
+        [ "${octet}" -le 255 ] || return 1
+    done
+    return 0
+}
+
+ap_dns_bypass_disable() {
+    {
+        while ${SYS_IPTABLES} -w 100 -t nat -D PREROUTING -j AP_DNS_BYPASS; do :; done
+        ${SYS_IPTABLES} -w 100 -t nat -F AP_DNS_BYPASS
+        ${SYS_IPTABLES} -w 100 -t nat -X AP_DNS_BYPASS
+
+        while ${SYS_IP6TABLES} -w 100 -D INPUT -j AP_DNS6_BYPASS; do :; done
+        ${SYS_IP6TABLES} -w 100 -F AP_DNS6_BYPASS
+        ${SYS_IP6TABLES} -w 100 -X AP_DNS6_BYPASS
+    } >/dev/null 2>&1
+}
+
+ap_dns_bypass_enable() {
+    ap_dns_bypass_disable
+    [ "${enable_ap_proxy:-true}" = "true" ] && return 0
+    [ "${#ap_list[@]}" -eq 0 ] && return 0
+    if ! { [ "${mihomo_dns_forward}" = "true" ] && [ "${bin_name}" = "mihomo" ]; } && [ "${bin_name}" != "clash" ]; then
+        return 0
+    fi
+
+    local bypass_dns="${ap_bypass_dns-223.5.5.5}"
+    if [ -n "${bypass_dns}" ] && ! is_ipv4 "${bypass_dns}" ; then
+        log Warn "热点 DNS 旁路: [${bypass_dns}] 不是合法的 IPv4 地址，已跳过 DNAT."
+        bypass_dns=""
+    elif [ -z "${bypass_dns}" ]; then
+        log Warn "热点 DNS 旁路: ap_bypass_dns 为空或未设置，热点客户端需自行配置可用 DNS."
+    fi
+
+    local ap priv
+    {
+        ${SYS_IPTABLES} -w 100 -t nat -N AP_DNS_BYPASS
+        ${SYS_IPTABLES} -w 100 -t nat -F AP_DNS_BYPASS
+        if [ -n "${bypass_dns}" ]; then
+            for ap in "${ap_list[@]}" ; do
+                for priv in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 ; do
+                    ${SYS_IPTABLES} -w 100 -t nat -A AP_DNS_BYPASS -i "${ap}" -d "${priv}" -p udp --dport 53 -j DNAT --to-destination "${bypass_dns}:53"
+                    ${SYS_IPTABLES} -w 100 -t nat -A AP_DNS_BYPASS -i "${ap}" -d "${priv}" -p tcp --dport 53 -j DNAT --to-destination "${bypass_dns}:53"
+                done
+            done
+        fi
+        ${SYS_IPTABLES} -w 100 -t nat -I PREROUTING 1 -j AP_DNS_BYPASS
+
+        if [ "${ipv6:-}" = "enable" ]; then
+            ${SYS_IP6TABLES} -w 100 -N AP_DNS6_BYPASS
+            ${SYS_IP6TABLES} -w 100 -F AP_DNS6_BYPASS
+            for ap in "${ap_list[@]}" ; do
+                ${SYS_IP6TABLES} -w 100 -A AP_DNS6_BYPASS -i "${ap}" -p udp --dport 53 -j REJECT || \
+                    ${SYS_IP6TABLES} -w 100 -A AP_DNS6_BYPASS -i "${ap}" -p udp --dport 53 -j DROP
+                ${SYS_IP6TABLES} -w 100 -A AP_DNS6_BYPASS -i "${ap}" -p tcp --dport 53 -j REJECT --reject-with tcp-reset || \
+                    ${SYS_IP6TABLES} -w 100 -A AP_DNS6_BYPASS -i "${ap}" -p tcp --dport 53 -j DROP
+            done
+            ${SYS_IP6TABLES} -w 100 -I INPUT 1 -j AP_DNS6_BYPASS
+        fi
+    } >/dev/null 2>&1
+
+    [ -n "${bypass_dns}" ] && log Info "热点 DNS 旁路: 网关 53 已重定向至 [${bypass_dns}:53]."
+}
+
 destroy_all_rules() {
   {
     local target_chains="BOX_LOCAL BOX_EXTERNAL CLASH_DNS_LOCAL CLASH_DNS_EXTERNAL BOX_INPUT_FILTER"
@@ -653,11 +920,15 @@ destroy_all_rules() {
     iptables="${SYS_IPTABLES} -w 100" && stop_redirect
 
     tun_forward_disable
+    ap_dns_bypass_disable
 
     echo 1 > /proc/sys/net/netfilter/nf_conntrack_flush
   } >/dev/null 2>&1
 }
 ipv6_disabled_flag="/dev/tmp/ipv6_disabled"
+ipv6_disabled_ifaces="/dev/tmp/ipv6_disabled_ifaces"
+ipv6_filter_fwd_state="/dev/tmp/ipv6_filter_fwd"
+if [ "${BOX_IPTABLES_LIB_ONLY:-0}" != "1" ]; then
 case "$1" in
   enable)
     pids=$(pgrep -f "$0 enable" | sort -n)
@@ -674,8 +945,11 @@ case "$1" in
     sleep 1
 
     if [ "${ipv6}" = "enable" ] ; then
-        log Info "IPv6 协议栈: [正在使用]."
+        if ipv6_needs_restore; then
+            restore_ipv6_ra
+        fi
         rm -f "${ipv6_disabled_flag}"
+        log Info "IPv6 协议栈: [正在使用]."
     else
         disable_ipv6
         echo 1 > "${ipv6_disabled_flag}"
@@ -685,6 +959,7 @@ case "$1" in
     if [ "${proxy_mode}" = "core" ]; then
         log Info "运行模式: ${proxy_mode} (TUN 纯内核转发)."
         tun_forward_enable
+        ap_dns_bypass_enable
         [ -f "${scripts_dir}/box.block" ] && "${scripts_dir}/box.block" enable >/dev/null 2>&1
         return 0
     fi
@@ -746,6 +1021,7 @@ case "$1" in
     fi
 
     tun_forward_enable
+    ap_dns_bypass_enable
     log Info "服务已启动完毕."
     [ -f "${scripts_dir}/box.block" ] && "${scripts_dir}/box.block" enable >/dev/null 2>&1
     "${scripts_dir}/ctr.inotify" w >/dev/null 2>&1 &
@@ -757,7 +1033,7 @@ case "$1" in
     destroy_all_rules
     sleep 1
 
-    if [ -f "${ipv6_disabled_flag}" ]; then
+    if ipv6_needs_restore; then
       enable_ipv6
       rm -f "${ipv6_disabled_flag}"
       log Info "IPv6 协议栈: [已恢复]."
@@ -773,17 +1049,23 @@ case "$1" in
     destroy_all_rules
     log Info "环境复位: 旧规则已清理，等待状态重置."
 
-    if [ -f "${ipv6_disabled_flag}" ]; then
-      disable_ipv6
-      log Warn "IPv6 协议栈: [已重新禁用]."
-    else
+    if [ "${ipv6}" = "enable" ]; then
+      if ipv6_needs_restore; then
+        restore_ipv6_ra
+      fi
+      rm -f "${ipv6_disabled_flag}"
       log Info "IPv6 协议栈: [正在使用]."
+    else
+      disable_ipv6
+      echo 1 > "${ipv6_disabled_flag}"
+      log Warn "IPv6 协议栈: [已重新禁用]."
     fi
 
     sleep 3
 
     if [ "${proxy_mode}" = "core" ]; then
         tun_forward_enable
+        ap_dns_bypass_enable
         log Info "规则重构完成 (TUN 纯内核转发)."
         return 0
     fi
@@ -833,22 +1115,26 @@ case "$1" in
     fi
 
     tun_forward_enable
+    ap_dns_bypass_enable
     log Info "防火墙规则重构完毕，服务已恢复运行."
    "${scripts_dir}/ctr.inotify" w >/dev/null 2>&1 &
     ;;
 
   enable_ipv6)
     enable_ipv6
+    rm -f "${ipv6_disabled_flag}"
     log Info "IPv6 协议栈已手动挂载."
     ;;
 
   disable_ipv6)
     disable_ipv6
+    echo 1 > "${ipv6_disabled_flag}"
     log Warn "IPv6 协议栈已手动卸载."
     ;;
 
   tun_forward_enable)
     tun_forward_enable
+    ap_dns_bypass_enable
     ;;
 
   tun_forward_disable)
@@ -859,3 +1145,4 @@ case "$1" in
     log Error "相关指令: $0 {enable|disable|renew|enable_ipv6|disable_ipv6|tun_forward_enable|tun_forward_disable}"
     ;;
 esac
+fi
